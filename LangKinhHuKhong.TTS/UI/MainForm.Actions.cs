@@ -1089,7 +1089,9 @@ public sealed partial class MainForm
         var previous = _mergeList.Items.Cast<ListViewItem>().Select(x =>
             ((x.Tag as AudioEntry)?.Id, x.Checked)).ToList();
         var savedChecks = previous.Where(x => x.Checked && x.Id is not null).Select(x => x.Id).ToHashSet();
-        var all = _storage.GetHistory();
+        // In Merge tab, order chronologically (oldest -> newest: Chương 1 -> Chương 2 -> Chương 3)
+        // while preserving any custom manual reordering the user already arranged.
+        var all = _storage.GetHistory().OrderBy(x => x.CreatedUtc).ToList();
         var sorted = previous.Select(x => all.FirstOrDefault(a => a.Id == x.Id)).Where(x => x is not null)
             .Cast<AudioEntry>().ToList();
         sorted.AddRange(all.Where(x => sorted.All(s => s.Id != x.Id)));

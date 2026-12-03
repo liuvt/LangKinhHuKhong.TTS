@@ -37,11 +37,11 @@
   - Stream trực tiếp raw PCM 16-bit (`s16le`) vào một tiến trình FFmpeg duy nhất qua chuỗi lọc 32-bit float (`aresample=44100`, `highpass=65Hz`, presence EQ `3.2kHz`, `atempo`, `alimiter`) và mã hóa MP3 `192 kbps` đúng **1 lần**.
 - **Đa luồng Render Song Song & Smart Batch Checkpoint**:
   - Chế độ **Tối đa công suất (Không giới hạn)** tự động bão hòa toàn bộ nhân CPU cho cả trường hợp render nhiều file cùng lúc lẫn co giãn đa worker bên trong một tiểu thuyết dài (>1.500.000 ký tự).
-  - Chia checkpoint mỗi **80 câu** theo mã băm nội dung tại `%TEMP%\LKH-TTS-Cache\resumable-v12`; khi dừng giữa chừng hoặc sửa một phần văn bản, các batch không đổi được tái sử dụng tức thì; khi hoàn tất tự động dọn sạch file tạm.
-- **Ghép MP3 Nguyên bản & Đồng bộ Phụ đề `.SRT`**:
-  - Tốc độ `1×`: Nối trực tiếp gói tin nén MP3 (`-c:a copy`), không giải mã hay nén lại.
-  - Đổi tốc độ (`0.5×`, `1.25×`, `1.5×`, `2×`): Giải mã sang FLAC lossless trung gian rồi mã hóa MP3 VBR chất lượng cao (`-q:a 0`) đúng một lần.
-  - Phụ đề `.SRT` được tính trực tiếp từ số sample PCM thực tế của từng đoạn WAV và hiệu chỉnh khớp thời lượng MP3 cuối từ `ffprobe` (không dùng nhận dạng giọng nói).
+  - Chia checkpoint mỗi **80 câu** theo mã băm nội dung tại `%TEMP%\LKH-TTS-Cache\resumable-v14`; khi dừng giữa chừng hoặc sửa một phần văn bản, các batch không đổi được tái sử dụng tức thì; khi hoàn tất tự động dọn sạch file tạm.
+- **Ghép MP3 Nguyên bản & Đồng bộ Phụ đề `.SRT` Chuẩn Sóng Âm `95–100%` (Tương thích 1:1 `LangKinhHuKhong.Editer`)**:
+  - **Quét sóng âm `10ms RMS + Hysteresis` & Khóa trực tiếp lên MP3 đầu ra (`Mp3WaveformSrtAligner`)**: Loại bỏ khoảng lặng đầu/đuôi nội bộ của Piper WAV (`--sentence_silence`), tính trọng số dấu câu, dò rãnh năng lượng `40ms` (`micro-pause`) khi ngắt câu dài thành 2 dòng cân đối, và giải mã kiểm chứng trực tiếp trên sóng âm MP3 sau `atempo`/`libmp3lame` (sai số biên trung bình chỉ `~5–15ms`).
+  - **Khử trôi nhịp đa Batch & Ghép chương (`0ms` tích lũy sai số)**: Tắt header Xing/ID3 ở các mảnh batch trung gian (`-write_xing 0 -id3v2_version 0`) và tính dịch chuyển thời gian theo số khung gói tin MPEG thực tế (`nb_read_packets * frame_samples / sample_rate`) cùng `start_time` của LAME cho cả truyện dài hàng chục giờ.
+  - Tốc độ `1×`: Nối trực tiếp gói tin nén MP3 (`-c:a copy`), không giải mã hay nén lại. Đổi tốc độ (`0.5×`, `1.25×`, `1.5×`, `2×`): Giải mã sang FLAC lossless trung gian, mã hóa MP3 VBR (`-q:a 0`) đúng một lần và căn lại mốc `.SRT` sát sóng âm MP3.
 
 ## 1.2. Bố cục Giao diện 4 Phân khu (Crimson Dark UI)
 

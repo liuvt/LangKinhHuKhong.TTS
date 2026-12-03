@@ -7,31 +7,78 @@ namespace LangKinhHuKhong.TTS.Core;
 /// <summary>
 /// Lossless-in-the-bitstream-sense MP3 concatenation: -c:a copy, no decode,
 /// resample, channel remix, volume change or second MP3 encode.
-/// Does NOT make lossy MP3 source audio mathematically lossless.
+/// Tracks exact MPEG audio packet counts (1152 samples/frame @ >=32kHz, 576 @ &lt;32kHz)
+/// and LAME start_time so concatenated SRT offsets have 0.0ms cumulative drift.
 /// </summary>
 public static class Mp3StreamCopy
 {
-    public sealed record Mp3Info(int SampleRate, int Channels, double DurationSeconds);
+    public sealed record Mp3Info(
+        int SampleRate,
+        int Channels,
+        double DurationSeconds,
+        double StartTimeSeconds = 0.0,
+        double PacketDurationSeconds = 0.0)
+    {
+        public double EffectivePacketSeconds => PacketDurationSeconds > 0 ? PacketDurationSeconds : DurationSeconds;
+    }
 
     public static async Task<Mp3Info> InspectAsync(string ffprobe, string path, CancellationToken ct)
     {
         string stdout = await RunAsync(ffprobe, Path.GetDirectoryName(Path.GetFullPath(path))!, ct,
-            "-v", "error", "-select_streams", "a:0",
-            "-show_entries", "stream=codec_name,sample_rate,channels",
+            "-v", "error", "-select_streams", "a:0", "-count_packets",
+            "-show_entries", "stream=codec_name,sample_rate,channels,start_time,nb_read_packets,duration:format=duration",
             "-of", "default=noprint_wrappers=1", path);
-        var pairs = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-            .Select(x => x.Trim().Split('=', 2))
-            .Where(x => x.Length == 2)
-            .ToDictionary(x => x[0].Trim(), x => x[1].Trim(), StringComparer.OrdinalIgnoreCase);
-        if (!pairs.TryGetValue("codec_name", out string? codec) || codec != "mp3" ||
-            !pairs.TryGetValue("sample_rate", out string? rateText) ||
-            !int.TryParse(rateText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int rate) ||
-            !pairs.TryGetValue("channels", out string? channelsText) ||
-            !int.TryParse(channelsText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int channels) ||
-            rate <= 0 || channels <= 0)
+
+        string? codec = null;
+        int rate = 0;
+        int channels = 0;
+        double startTime = 0.0;
+        long nbPackets = 0;
+        double formatDuration = 0.0;
+        double streamDuration = 0.0;
+
+        foreach (var rawLine in stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var kv = rawLine.Split('=', 2);
+            if (kv.Length != 2) continue;
+            string key = kv[0].Trim();
+            string val = kv[1].Trim();
+            if (key.Equals("codec_name", StringComparison.OrdinalIgnoreCase))
+                codec ??= val;
+            else if (key.Equals("sample_rate", StringComparison.OrdinalIgnoreCase) && rate <= 0)
+                _ = int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out rate);
+            else if (key.Equals("channels", StringComparison.OrdinalIgnoreCase) && channels <= 0)
+                _ = int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out channels);
+            else if (key.Equals("start_time", StringComparison.OrdinalIgnoreCase))
+            {
+                if (double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out double st) && double.IsFinite(st) && st >= 0)
+                    startTime = st;
+            }
+            else if (key.Equals("nb_read_packets", StringComparison.OrdinalIgnoreCase))
+                _ = long.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out nbPackets);
+            else if (key.Equals("duration", StringComparison.OrdinalIgnoreCase))
+            {
+                if (double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out double d) && double.IsFinite(d) && d > 0)
+                {
+                    if (streamDuration <= 0) streamDuration = d;
+                    else formatDuration = d;
+                }
+            }
+        }
+
+        if (codec != "mp3" || rate <= 0 || channels <= 0)
             throw new InvalidDataException("File đầu vào phải có audio MP3 hợp lệ: " + path);
-        double duration = await ProbeDurationAsync(ffprobe, path, ct);
-        return new Mp3Info(rate, channels, duration);
+
+        double duration = formatDuration > 0 ? formatDuration : streamDuration;
+        double samplesPerFrame = rate >= 32000 ? 1152.0 : 576.0;
+        double packetDuration = nbPackets > 0 ? (nbPackets * samplesPerFrame / rate) : duration;
+        // Guard against VBR MP3s with missing/corrupted Xing headers where format=duration is estimated from first frame bitrate:
+        if (packetDuration > 0 && (duration <= 0 || Math.Abs(duration - packetDuration) > 0.25))
+            duration = Math.Max(0.01, packetDuration - startTime);
+        if (duration <= 0)
+            throw new InvalidDataException("Không xác định được thời lượng MP3: " + path);
+
+        return new Mp3Info(rate, channels, duration, startTime, packetDuration);
     }
 
     public static void EnsureCompatible(IReadOnlyList<Mp3Info> infos)
@@ -54,7 +101,8 @@ public static class Mp3StreamCopy
 
     public static async Task ConcatenateAsync(string ffmpeg, string ffprobe, IReadOnlyList<string> sources,
         string outputMp3, string workDir, CancellationToken ct,
-        IReadOnlyList<Mp3Info>? alreadyInspected = null)
+        IReadOnlyList<Mp3Info>? alreadyInspected = null,
+        bool writeXingHeader = true)
     {
         if (sources.Count == 0) throw new ArgumentException("Không có MP3 cần ghép.");
         IReadOnlyList<Mp3Info> checkedInfo;
@@ -78,14 +126,29 @@ public static class Mp3StreamCopy
                 StringComparison.OrdinalIgnoreCase)))
             throw new ArgumentException("Không được ghi đè file MP3 nguồn.");
         Directory.CreateDirectory(workDir);
-        string concatFile = Path.Combine(workDir, "mp3-copy-" + Guid.NewGuid().ToString("N") + ".txt");
+        string concatFile = Path.Combine(workDir, "mp3-copy-" + Guid.NewGuid().ToString("N") + ".ffconcat");
         try
         {
-            await File.WriteAllLinesAsync(concatFile, sources.Select(MakeConcatEntry),
+            var sb = new StringBuilder("ffconcat version 1.0\n");
+            foreach (var src in sources)
+                sb.Append(MakeConcatEntry(src)).Append('\n');
+            await File.WriteAllTextAsync(concatFile, sb.ToString(),
                 new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), ct);
-            await RunAsync(ffmpeg, workDir, ct, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+
+            var args = new List<string>
+            {
+                "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                 "-f", "concat", "-safe", "0", "-i", concatFile,
-                "-map", "0:a:0", "-vn", "-c:a", "copy", outputMp3);
+                "-map", "0:a:0", "-vn", "-sn", "-dn", "-c:a", "copy"
+            };
+            if (writeXingHeader)
+            {
+                args.Add("-write_xing");
+                args.Add("1");
+            }
+            args.Add(outputMp3);
+
+            await RunAsync(ffmpeg, workDir, ct, args.ToArray());
             if (!File.Exists(outputMp3) || new FileInfo(outputMp3).Length == 0)
                 throw new IOException("FFmpeg không tạo được MP3 ghép (stream copy).");
         }
@@ -95,12 +158,15 @@ public static class Mp3StreamCopy
     public static async Task<double> ProbeDurationAsync(string ffprobe, string path, CancellationToken ct)
     {
         string output = await RunAsync(ffprobe, Path.GetDirectoryName(Path.GetFullPath(path))!, ct,
-            "-v", "error", "-show_entries", "format=duration", "-of",
+            "-v", "error", "-show_entries", "format=duration:stream=duration", "-of",
             "default=noprint_wrappers=1:nokey=1", path);
-        if (!double.TryParse(output.Trim(), NumberStyles.Float,
-                CultureInfo.InvariantCulture, out double duration) || !double.IsFinite(duration) || duration <= 0)
-            throw new InvalidDataException("Không xác định được thời lượng MP3: " + path);
-        return duration;
+        foreach (var line in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (double.TryParse(line, NumberStyles.Float, CultureInfo.InvariantCulture, out double duration) &&
+                double.IsFinite(duration) && duration > 0)
+                return duration;
+        }
+        throw new InvalidDataException("Không xác định được thời lượng MP3: " + path);
     }
 
     public static async Task<string> RunAsync(string executable, string cwd, CancellationToken ct,

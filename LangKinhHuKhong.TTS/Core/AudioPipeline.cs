@@ -105,7 +105,7 @@ public sealed class AudioPipeline
             RedirectStandardError = true,
             RedirectStandardOutput = true
         };
-        AddArgs(psi, "-v", "error", "-show_entries", "format=duration",
+        AddArgs(psi, "-v", "error", "-show_entries", "format=duration:stream=duration",
             "-of", "default=noprint_wrappers=1:nokey=1", mp3);
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Không chạy được ffprobe.");
         try
@@ -115,12 +115,19 @@ public sealed class AudioPipeline
             await proc.WaitForExitAsync(ct);
             var output = await outTask;
             var errors = await errTask;
-            if (proc.ExitCode != 0 ||
-                !double.TryParse(output.Trim(), System.Globalization.NumberStyles.Float,
-                    System.Globalization.CultureInfo.InvariantCulture, out var seconds) ||
-                !double.IsFinite(seconds) || seconds <= 0)
-                throw new InvalidDataException("ffprobe không xác định được độ dài MP3: " + Limit(errors));
-            return TimeSpan.FromSeconds(seconds);
+            if (proc.ExitCode == 0)
+            {
+                foreach (var line in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    if (double.TryParse(line, System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out var seconds) &&
+                        double.IsFinite(seconds) && seconds > 0)
+                    {
+                        return TimeSpan.FromSeconds(seconds);
+                    }
+                }
+            }
+            throw new InvalidDataException("ffprobe không xác định được độ dài MP3: " + Limit(errors));
         }
         catch { await KillAsync(proc); throw; }
     }

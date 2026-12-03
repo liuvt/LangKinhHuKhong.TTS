@@ -16,6 +16,12 @@ public static class WavPacing
         public long FrameCount => DataLength / BlockAlign;
     }
 
+    public sealed record SpeechEnvelope(
+        PcmInfo Format,
+        long SpeechStartFrame,
+        long SpeechEndFrame,
+        float[] FrameDb10ms);
+
     public static async Task ComposeAsync(IReadOnlyList<Piece> pieces, string targetWav,
         int initialSilenceMs, CancellationToken ct)
     {
@@ -105,6 +111,142 @@ public static class WavPacing
     {
         var info = ReadPcmInfo(path);
         return TimeSpan.FromSeconds((info.DataLength / (double)info.BlockAlign) / info.SampleRate);
+    }
+
+    /// <summary>
+    /// High-resolution 10ms RMS + adaptive noise-floor Hysteresis speech boundary scanner
+    /// (upgraded to match LangKinhHuKhong.Editer's ScanExactSpeechSegmentsFromPcm):
+    /// - Strips Piper's internal pre-onset dead silence and --sentence_silence tail from subtitle cues
+    ///   without altering the raw PCM audio frames sent to FFmpeg.
+    /// - Preserves voiceless Vietnamese initial consonants (s, x, kh, ph, th, h, gi) via 30ms slope/ZCR lookback
+    ///   and trailing nasal/glide codas via 30ms release pad.
+    /// </summary>
+    public static SpeechEnvelope AnalyzeSpeechEnvelope(string wavPath)
+    {
+        var info = ReadPcmInfo(wavPath);
+        long totalFrames = info.FrameCount;
+        int winFrames = Math.Max(1, (int)Math.Round(info.SampleRate * 0.010)); // 10ms frame
+        int totalWins = (int)(totalFrames / winFrames);
+        if (totalWins < 6)
+            return new SpeechEnvelope(info, 0, totalFrames, []);
+
+        var frameDb = new float[totalWins];
+        var frameZcr = new ushort[totalWins];
+        int frameBytes = winFrames * info.BlockAlign;
+        const int chunkWins = 2048;
+        byte[] buf = new byte[chunkWins * frameBytes];
+
+        float peakDb = -96.0f;
+        using (var fs = new FileStream(wavPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            fs.Seek(info.DataOffset, SeekOrigin.Begin);
+            int winIdx = 0;
+            while (winIdx < totalWins)
+            {
+                int toReadWins = Math.Min(chunkWins, totalWins - winIdx);
+                int targetBytes = toReadWins * frameBytes;
+                int gotBytes = 0;
+                while (gotBytes < targetBytes)
+                {
+                    int r = fs.Read(buf, gotBytes, targetBytes - gotBytes);
+                    if (r == 0) break;
+                    gotBytes += r;
+                }
+                int actualWins = gotBytes / frameBytes;
+                if (actualWins <= 0) break;
+
+                ReadOnlySpan<byte> span = buf.AsSpan(0, actualWins * frameBytes);
+                for (int w = 0; w < actualWins; w++)
+                {
+                    long sumSq = 0;
+                    int crossings = 0;
+                    int baseOff = w * frameBytes;
+                    short prev = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(baseOff, 2));
+                    for (int s = 0; s < winFrames; s++)
+                    {
+                        short sample = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(baseOff + s * info.BlockAlign, 2));
+                        sumSq += (long)sample * sample;
+                        if (s > 0 && ((sample >= 0) != (prev >= 0)))
+                            crossings++;
+                        prev = sample;
+                    }
+                    double rms = Math.Sqrt(sumSq / (double)winFrames);
+                    float db = (float)(20.0 * Math.Log10(Math.Max(1.0, rms) / 32768.0));
+                    frameDb[winIdx + w] = db;
+                    frameZcr[winIdx + w] = (ushort)Math.Min(ushort.MaxValue, crossings);
+                    if (db > peakDb) peakDb = db;
+                }
+                winIdx += actualWins;
+            }
+        }
+
+        int sampleStep = Math.Max(1, totalWins / 4096);
+        var sampled = new List<float>((totalWins / sampleStep) + 1);
+        for (int i = 0; i < totalWins; i += sampleStep)
+            sampled.Add(frameDb[i]);
+        sampled.Sort();
+        float noiseFloorDb = sampled[(int)(sampled.Count * 0.10)];
+
+        // Flat synthetic test fixtures (e.g. constant sample value across entire WAV) or silent placeholders:
+        if (peakDb < -65.0f || peakDb - noiseFloorDb < 3.0f)
+            return new SpeechEnvelope(info, 0, totalFrames, frameDb);
+
+        float onsetDb = Math.Clamp(Math.Max(noiseFloorDb + 13.0f, -43.5f), -44.0f, -26.0f);
+        if (onsetDb > peakDb - 4.0f)
+            onsetDb = Math.Max(noiseFloorDb + 4.0f, peakDb - 8.0f);
+        float holdDb = onsetDb - 4.5f;
+        int minFricativeZcr = Math.Max(18, (int)Math.Round(28.0 * info.SampleRate / 22050.0));
+
+        int firstActive = -1;
+        for (int w = 0; w < totalWins; w++)
+        {
+            if (frameDb[w] >= onsetDb)
+            {
+                firstActive = w;
+                break;
+            }
+        }
+        if (firstActive < 0)
+            return new SpeechEnvelope(info, 0, totalFrames, frameDb);
+
+        // Walk back up to 40ms across rising vocal slope or high-ZCR voiceless fricative onsets (s, kh, ph, th, h)
+        int onsetWin = firstActive;
+        while (onsetWin > 0 && firstActive - onsetWin < 4)
+        {
+            int prev = onsetWin - 1;
+            bool voicedSlope = frameDb[prev] >= holdDb - 4.0f;
+            bool voicelessOnset = frameDb[prev] >= noiseFloorDb + 5.5f && frameZcr[prev] >= minFricativeZcr;
+            if (voicedSlope || voicelessOnset)
+                onsetWin = prev;
+            else
+                break;
+        }
+
+        int lastActive = firstActive;
+        for (int w = totalWins - 1; w >= firstActive; w--)
+        {
+            if (frameDb[w] >= holdDb)
+            {
+                lastActive = w;
+                break;
+            }
+        }
+
+        int endWin = lastActive + 1;
+        while (endWin < totalWins && endWin - (lastActive + 1) < 2 && frameDb[endWin] >= holdDb - 3.5f)
+            endWin++;
+
+        long leadPad = SilenceFrameCount(info.SampleRate, 20);
+        long trailPad = SilenceFrameCount(info.SampleRate, 30);
+        long speechStart = Math.Max(0L, (long)onsetWin * winFrames - leadPad);
+        long speechEnd = Math.Min(totalFrames, (long)endWin * winFrames + trailPad);
+        if (speechEnd <= speechStart + SilenceFrameCount(info.SampleRate, 40))
+        {
+            speechStart = 0;
+            speechEnd = totalFrames;
+        }
+
+        return new SpeechEnvelope(info, speechStart, speechEnd, frameDb);
     }
 
     /// <summary>

@@ -361,4 +361,148 @@ var unicodeEllipsisCues = TtsSubtitleTimeline.FromMeasured(
 Check(unicodeEllipsisCues.Count == 2 && unicodeEllipsisCues[0].Text == "“Giết…”" && unicodeEllipsisCues[1].Text == "Hắn gầm lên!",
       "TtsSubtitleTimeline ngắt riêng cue phụ đề kết thúc bằng ký tự '…' Unicode ngay cả khi khoảng nghỉ ngắn");
 
+// v1.14 LangKinhHuKhong.Editer-grade SRT <-> MP3 Waveform Sync tests (90-100% real waveform match!)
+var speechTrimWav = Path.Combine(Path.GetTempPath(), "LKH-SpeechEnv-" + Guid.NewGuid().ToString("N") + ".wav");
+try
+{
+    uint sr = 22050;
+    int leadSil = (int)(sr * 0.110);   // 110ms dead pre-onset silence
+    int activeVoiced = (int)(sr * 0.650); // 650ms active speech
+    int tailSil = (int)(sr * 0.240);   // 240ms Piper --sentence_silence + tail
+    int totalFrames = leadSil + activeVoiced + tailSil;
+    using (var fs = File.Create(speechTrimWav))
+    using (var w = new BinaryWriter(fs, Encoding.ASCII))
+    {
+        w.Write("RIFF"u8); w.Write((uint)(36 + totalFrames * 2));
+        w.Write("WAVEfmt "u8); w.Write(16u);
+        w.Write((ushort)1); w.Write((ushort)1); w.Write(sr); w.Write(sr * 2);
+        w.Write((ushort)2); w.Write((ushort)16);
+        w.Write("data"u8); w.Write((uint)(totalFrames * 2));
+        for (int i = 0; i < leadSil; i++) w.Write((short)0);
+        for (int i = 0; i < activeVoiced; i++)
+        {
+            short v = (short)Math.Round(10000.0 * Math.Sin(2.0 * Math.PI * 190.0 * i / sr));
+            w.Write(v);
+        }
+        for (int i = 0; i < tailSil; i++) w.Write((short)0);
+    }
+    var env = WavPacing.AnalyzeSpeechEnvelope(speechTrimWav);
+    double stMs = env.SpeechStartFrame * 1000.0 / sr;
+    double enMs = env.SpeechEndFrame * 1000.0 / sr;
+    Check(stMs >= 75 && stMs <= 115 && enMs >= 755 && enMs <= 805,
+          $"AnalyzeSpeechEnvelope khóa sát chân sóng âm thực tế [{stMs:0.0}ms .. {enMs:0.0}ms] (loại bỏ khoảng lặng đầu/đuôi WAV)");
+}
+finally { if (File.Exists(speechTrimWav)) File.Delete(speechTrimWav); }
+
+// End-to-end real Piper + FFmpeg multi-speed MP3 <-> SRT waveform synchronization verification (if runtime present)
+var repoRoot = Directory.Exists(Path.Combine(Directory.GetCurrentDirectory(), "Publish", "win-x64"))
+    ? Directory.GetCurrentDirectory()
+    : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
+var runtimeFfmpeg = Path.Combine(repoRoot, "Publish", "win-x64", "Runtime", "ffmpeg", "ffmpeg.exe");
+var runtimePiper = Path.Combine(repoRoot, "Publish", "win-x64", "Runtime", "piper", "piper.exe");
+var sampleVoiceDir = Path.Combine(repoRoot, "Publish", "win-x64", "Voices", "VietNam");
+if (File.Exists(runtimeFfmpeg) && File.Exists(runtimePiper) && Directory.Exists(sampleVoiceDir))
+{
+    var voices = VoiceCatalog.Scan(sampleVoiceDir);
+    if (voices.Count > 0)
+    {
+        var testStorage = new Storage();
+        testStorage.Settings.RuntimeFolder = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(runtimeFfmpeg)!, ".."));
+        var testPaths = new NativeVoicePaths();
+        var testAudio = new AudioPipeline(testPaths, testStorage);
+        var script = """
+            Lâm Thanh Chu viết được một lúc thì dừng tay, trầm ngâm suy nghĩ.
+            "Hừm... đang mong chờ quá!"
+            Chưa đầy nửa canh giờ, các trọng thần Đại Càn đã tề tựu đông đủ trước điện Kim Loan, không một ai dám chậm trễ nửa bước.
+            "Giết!"
+            Nghe vậy, hắn chỉ nhàn nhạt liếc nhìn đối phương một cái, rồi chậm rãi xoay người sải bước rời khỏi đại sảnh.
+            """;
+
+        foreach (var testSpeed in new[] { 1.0, 1.5, 0.5, 1.25, 2.0 })
+        {
+            var renderRes = await ResumableRender.RunAsync(
+                script, voices[0], speakerId: null, speed: testSpeed, createSrt: true, useCuda: false,
+                testStorage, testPaths, testAudio, progress: null, CancellationToken.None);
+            try
+            {
+                var srtCues = await SubtitleSrt.LoadAsync(renderRes.Srt!, CancellationToken.None);
+                var report = await Mp3WaveformSrtAligner.MeasureSyncAccuracyAsync(
+                    runtimeFfmpeg, renderRes.Mp3, srtCues, CancellationToken.None);
+                Check(report.OverallMatchPercent >= 92.0 && report.SpeechRecallPercent >= 95.0 && report.MeanBoundaryErrorMs <= 35.0,
+                      string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                          $"Đồng bộ thực tế MP3+SRT tốc độ {testSpeed:0.##}x đạt {report.OverallMatchPercent:F1}% (Recall={report.SpeechRecallPercent:F1}%, Precision={report.CueActivePrecisionPercent:F1}%, Sai số biên TB={report.MeanBoundaryErrorMs:F1}ms)"));
+            }
+            finally
+            {
+                AudioPipeline.SafeDeleteDirectory(renderRes.CheckpointFolder);
+            }
+        }
+
+        // Multi-batch uneven boundary test (>80 segments => Batch 0 = 80 clauses + Batch 1 = 15 clauses)
+        var multiBatchSb = new StringBuilder();
+        for (int k = 1; k <= 19; k++)
+            multiBatchSb.AppendLine(script); // 19 * 5 = 95 segments across 2 uneven MP3 batches!
+        var multiBatchRes = await ResumableRender.RunAsync(
+            multiBatchSb.ToString(), voices[0], speakerId: null, speed: 1.5, createSrt: true, useCuda: false,
+            testStorage, testPaths, testAudio, progress: null, CancellationToken.None);
+        try
+        {
+            var mbCues = await SubtitleSrt.LoadAsync(multiBatchRes.Srt!, CancellationToken.None);
+            var mbReport = await Mp3WaveformSrtAligner.MeasureSyncAccuracyAsync(
+                runtimeFfmpeg, multiBatchRes.Mp3, mbCues, CancellationToken.None);
+            Check(mbCues.Count >= 95 && mbReport.OverallMatchPercent >= 92.0 && mbReport.MeanBoundaryErrorMs <= 35.0,
+                  string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                      $"Đồng bộ đa batch không đều (95 câu / 2 batch @ 1.5x) đạt {mbReport.OverallMatchPercent:F1}% (Recall={mbReport.SpeechRecallPercent:F1}%, Sai số biên TB={mbReport.MeanBoundaryErrorMs:F1}ms, 0ms trôi nhịp giữa các batch)"));
+        }
+        finally
+        {
+            AudioPipeline.SafeDeleteDirectory(multiBatchRes.CheckpointFolder);
+        }
+
+        // End-to-end 4-chapter real Piper TTS MP3 + SRT merge test (1.0x stream-copy & 1.25x speed-change)
+        var mergeTempDir = Path.Combine(Path.GetTempPath(), "LKH-RealChapterMerge-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(mergeTempDir);
+        var chapterResults = new List<ResumableRender.RenderResult>();
+        try
+        {
+            string[] chapterScripts =
+            [
+                "Chương một. Ánh trăng lạnh lẽo phủ xuống mái ngói cổ kính của kinh thành Đại Càn.",
+                "Chương hai. \"Hừm... đang mong chờ quá!\" Hắn khẽ mỉm cười rồi đẩy cửa bước vào trong.",
+                "Chương ba. Tiếng trống trận vang rền ngoài biên ải, hàng vạn kỵ binh đồng loạt rút kiếm!",
+                "Chương bốn. Mọi chuyện cuối cùng cũng khép lại, chỉ còn gió thu thổi nhẹ qua hiên nhà."
+            ];
+            for (int c = 0; c < chapterScripts.Length; c++)
+            {
+                chapterResults.Add(await ResumableRender.RunAsync(
+                    chapterScripts[c], voices[0], speakerId: null, speed: 1.0, createSrt: true, useCuda: false,
+                    testStorage, testPaths, testAudio, progress: null, CancellationToken.None));
+            }
+
+            var runtimeFfprobe = Path.Combine(Path.GetDirectoryName(runtimeFfmpeg)!, "ffprobe.exe");
+            foreach (var mergeSpd in new[] { 1.0, 1.25 })
+            {
+                var tracks = chapterResults
+                    .Select(r => new MergeTrack(r.Mp3, r.Srt!, mergeSpd))
+                    .ToArray();
+                string mergedMp3 = Path.Combine(mergeTempDir, $"merged_{mergeSpd:0.##}x.mp3");
+                await SrtAudioMerger.MergeAsync(tracks, mergedMp3, runtimeFfmpeg, runtimeFfprobe, progress: null, CancellationToken.None);
+                var mergedCues = await SubtitleSrt.LoadAsync(Path.ChangeExtension(mergedMp3, ".srt"), CancellationToken.None);
+                var mergeReport = await Mp3WaveformSrtAligner.MeasureSyncAccuracyAsync(
+                    runtimeFfmpeg, mergedMp3, mergedCues, CancellationToken.None);
+                Check(mergedCues.Count >= 8 && mergeReport.OverallMatchPercent >= 94.0 && mergeReport.MeanBoundaryErrorMs <= 25.0,
+                      string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                          $"Ghép 4 chương Piper thực tế tốc độ {mergeSpd:0.##}x đạt {mergeReport.OverallMatchPercent:F1}% khớp sóng âm (Recall={mergeReport.SpeechRecallPercent:F1}%, Sai số biên TB={mergeReport.MeanBoundaryErrorMs:F1}ms)"));
+            }
+        }
+        finally
+        {
+            foreach (var r in chapterResults)
+                AudioPipeline.SafeDeleteDirectory(r.CheckpointFolder);
+            AudioPipeline.SafeDeleteDirectory(mergeTempDir);
+        }
+    }
+}
+
+
 

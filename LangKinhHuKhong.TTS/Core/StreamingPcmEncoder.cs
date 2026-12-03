@@ -25,7 +25,8 @@ public sealed class StreamingPcmEncoder : IAsyncDisposable
     public const uint OutputMp3SampleRate = 44100u;
     private static readonly HashSet<double> AllowedSpeeds = [0.5, 1, 1.25, 1.5, 2];
 
-    public StreamingPcmEncoder(string ffmpegExe, string destinationMp3, string initialWav, double outputSpeed = 1.0)
+    public StreamingPcmEncoder(string ffmpegExe, string destinationMp3, string initialWav,
+        double outputSpeed = 1.0, bool writeXingHeader = true)
     {
         if (!File.Exists(ffmpegExe)) throw new FileNotFoundException("Thiếu ffmpeg.exe.", ffmpegExe);
         if (!AllowedSpeeds.Contains(outputSpeed))
@@ -47,8 +48,18 @@ public sealed class StreamingPcmEncoder : IAsyncDisposable
             "-threads", "1",
             "-f", "s16le", "-ar", rate, "-ac", channels, "-i", "pipe:0",
             "-vn", "-af", clarityFilter,
-            "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100", destinationMp3 })
+            "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100" })
             start.ArgumentList.Add(arg);
+        if (!writeXingHeader)
+        {
+            // Suppress intermediate Xing/ID3 frames on batch segments (same as LangKinhHuKhong.Editer Mp3SrtEditor)
+            // so stream-copy concatenation has zero mid-stream metadata frames and zero non-monotonic DTS drift.
+            start.ArgumentList.Add("-write_xing");
+            start.ArgumentList.Add("0");
+            start.ArgumentList.Add("-id3v2_version");
+            start.ArgumentList.Add("0");
+        }
+        start.ArgumentList.Add(destinationMp3);
         _process = Process.Start(start) ?? throw new InvalidOperationException("Không khởi động được FFmpeg.");
         _stdin = _process.StandardInput.BaseStream;
         _errors = _process.StandardError.ReadToEndAsync();

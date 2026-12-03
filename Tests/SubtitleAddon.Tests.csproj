@@ -11,6 +11,7 @@
     <Compile Include="../LangKinhHuKhong.TTS/Core/SpeechPacing.cs" Link="SpeechPacing.cs" />
     <Compile Include="../LangKinhHuKhong.TTS/Core/SubtitleSrt.cs" Link="SubtitleSrt.cs" />
     <Compile Include="../LangKinhHuKhong.TTS/Core/TtsSubtitleTimeline.cs" Link="TtsSubtitleTimeline.cs" />
+    <Compile Include="../LangKinhHuKhong.TTS/Core/Mp3WaveformSrtAligner.cs" Link="Mp3WaveformSrtAligner.cs" />
     <Compile Include="../LangKinhHuKhong.TTS/Core/SubtitleChunking.cs" Link="SubtitleChunking.cs" />
     <Compile Include="../LangKinhHuKhong.TTS/Core/SrtAudioMerger.cs" Link="SrtAudioMerger.cs" />
     <Compile Include="../LangKinhHuKhong.TTS/Core/Mp3StreamCopy.cs" Link="Mp3StreamCopy.cs" />
@@ -19,7 +20,11 @@
     <Compile Include="../LangKinhHuKhong.TTS/Core/VoiceLanguage.cs" Link="VoiceLanguage.cs" />
     <Compile Include="../LangKinhHuKhong.TTS/Core/VoiceCatalog.cs" Link="VoiceCatalog.cs" />
     <Compile Include="../LangKinhHuKhong.TTS/Models/AppModels.cs" Link="AppModels.cs" />
+    <Compile Include="../LangKinhHuKhong.TTS/Core/Storage.cs" Link="Storage.cs" />
     <Compile Include="../LangKinhHuKhong.TTS/Core/StreamingPcmEncoder.cs" Link="StreamingPcmEncoder.cs" />
     <Compile Include="../LangKinhHuKhong.TTS/Core/NativeVoicePaths.cs" Link="NativeVoicePaths.cs" />
+    <Compile Include="../LangKinhHuKhong.TTS/Core/AudioPipeline.cs" Link="AudioPipeline.cs" />
+    <Compile Include="../LangKinhHuKhong.TTS/Core/PersistentPiperSession.cs" Link="PersistentPiperSession.cs" />
+    <Compile Include="../LangKinhHuKhong.TTS/Core/ResumableRender.cs" Link="ResumableRender.cs" />
   </ItemGroup>
 </Project>

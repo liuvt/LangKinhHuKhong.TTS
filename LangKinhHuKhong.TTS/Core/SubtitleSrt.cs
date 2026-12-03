@@ -6,11 +6,13 @@ namespace LangKinhHuKhong.TTS.Core;
 
 public sealed record SubtitleCue(TimeSpan Start, TimeSpan End, string Text);
 
-/// <summary>Pure SRT parser/writer. No speech recognition and no audio transcription.</summary>
+/// <summary>Pure SRT parser/writer compatible 1:1 with LangKinhHuKhong.Editer SubtitleComposer (UTF-8 clean).</summary>
 public static class SubtitleSrt
 {
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
     private static readonly Regex Timing = new(
-        @"^\s*(?<start>\d{2,}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*(?<end>\d{2,}:\d{2}:\d{2}[,.]\d{3})(?:\s+.*)?$",
+        @"^\s*(?<start>\d{1,5}:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*(?<end>\d{1,5}:\d{2}:\d{2}[,.]\d{1,3})(?:\s+.*)?$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     public static List<SubtitleCue> Parse(string contents)
@@ -18,12 +20,17 @@ public static class SubtitleSrt
         if (contents is null) throw new ArgumentNullException(nameof(contents));
         string normalized = contents.TrimStart('\uFEFF').Replace("\r\n", "\n").Replace('\r', '\n');
         var output = new List<SubtitleCue>();
-        var blocks = Regex.Split(normalized.Trim(), @"\n\s*\n");
+        var blocks = Regex.Split(normalized.Trim(), @"\n[ \t]*\n+");
         foreach (var block in blocks)
         {
+            if (string.IsNullOrWhiteSpace(block)) continue;
             var lines = block.Split('\n');
-            int timingLine = (lines.Length > 0 && int.TryParse(lines[0].Trim(), out _)) ? 1 : 0;
-            if (timingLine >= lines.Length) continue;
+            int timingLine = Array.FindIndex(lines, x => x.Contains("-->", StringComparison.Ordinal));
+            if (timingLine < 0)
+            {
+                timingLine = (lines.Length > 0 && int.TryParse(lines[0].Trim(), out _)) ? 1 : 0;
+                if (timingLine >= lines.Length) continue;
+            }
             var m = Timing.Match(lines[timingLine]);
             if (!m.Success) throw new InvalidDataException($"SRT không có timecode hợp lệ: {lines[timingLine]}");
             var start = ParseTime(m.Groups["start"].Value);
@@ -36,7 +43,7 @@ public static class SubtitleSrt
         return output;
     }
 
-    /// <summary>Apply actual post-FFmpeg PCM duration to captions from native-speed Piper WAVs.</summary>
+    /// <summary>Apply actual post-FFmpeg PCM duration ratio to captions from native-speed Piper WAVs.</summary>
     public static List<SubtitleCue> RescaleTimeline(IReadOnlyList<SubtitleCue> cues,
         TimeSpan originalDuration, TimeSpan renderedDuration)
     {
@@ -54,6 +61,31 @@ public static class SubtitleSrt
                 output.Add(new SubtitleCue(new TimeSpan(startTicks), new TimeSpan(endTicks), cue.Text));
         }
         return output;
+    }
+
+    /// <summary>
+    /// Shifts and clamps cues using exact MP3 packet offsets (zero rubber-band scaling error)
+    /// while guaranteeing monotonic non-overlapping timecodes.
+    /// </summary>
+    public static void AppendShiftedCues(
+        List<SubtitleCue> target,
+        IReadOnlyList<SubtitleCue> batchCues,
+        double shiftSeconds,
+        double maxDurationSeconds)
+    {
+        long maxTicks = Math.Max(TimeSpan.TicksPerMillisecond * 50, TimeSpan.FromSeconds(maxDurationSeconds).Ticks);
+        long shiftTicks = (long)Math.Round(shiftSeconds * TimeSpan.TicksPerSecond);
+
+        foreach (var cue in batchCues)
+        {
+            long minStart = target.Count > 0 ? target[^1].End.Ticks : 0L;
+            long st = Math.Clamp(cue.Start.Ticks + shiftTicks, minStart, maxTicks);
+            long en = Math.Clamp(cue.End.Ticks + shiftTicks, st, maxTicks);
+            if (en <= st)
+                en = Math.Min(maxTicks, st + TimeSpan.TicksPerMillisecond * 40);
+            if (en > st)
+                target.Add(new SubtitleCue(new TimeSpan(st), new TimeSpan(en), cue.Text));
+        }
     }
 
     public static string Serialize(IReadOnlyList<SubtitleCue> cues)
@@ -75,12 +107,20 @@ public static class SubtitleSrt
 
     public static async Task SaveAsync(string path, IReadOnlyList<SubtitleCue> cues, CancellationToken ct = default)
     {
-        await File.WriteAllTextAsync(path, Serialize(cues), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct);
+        var dir = Path.GetDirectoryName(Path.GetFullPath(path));
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        if (File.Exists(path))
+        {
+            try { File.SetAttributes(path, FileAttributes.Normal); } catch { }
+        }
+        await File.WriteAllTextAsync(path, Serialize(cues), Utf8NoBom, ct);
     }
 
     public static async Task<List<SubtitleCue>> LoadAsync(string path, CancellationToken ct = default)
     {
-        var txt = await File.ReadAllTextAsync(path, Encoding.UTF8, ct);
+        using var fs = File.OpenRead(path);
+        using var reader = new StreamReader(fs, new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: true);
+        var txt = await reader.ReadToEndAsync(ct);
         return Parse(txt);
     }
 
@@ -103,7 +143,8 @@ public static class SubtitleSrt
         if (parts.Length != 3 || mainAndMs.Length != 2 ||
             !long.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out long h) ||
             !int.TryParse(parts[1], out int min) || !int.TryParse(parts[2], out int sec) ||
-            !int.TryParse(mainAndMs[1], out int ms) ||
+            mainAndMs[1].Length is < 1 or > 3 ||
+            !int.TryParse(mainAndMs[1].PadRight(3, '0'), out int ms) ||
             min is < 0 or > 59 || sec is < 0 or > 59 || ms is < 0 or > 999)
             throw new InvalidDataException("Timecode SRT không đúng định dạng HH:MM:SS,mmm.");
         return TimeSpan.FromMilliseconds(checked(h * 3_600_000L + min * 60_000L + sec * 1000L + ms));

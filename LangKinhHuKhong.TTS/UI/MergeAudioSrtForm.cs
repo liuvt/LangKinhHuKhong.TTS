@@ -144,12 +144,46 @@ public sealed class MergeAudioSrtForm : Form
     {
         using var dlg = new OpenFileDialog { Filter = "MP3 audio (*.mp3)|*.mp3", Multiselect = true, Title = "Chọn MP3 theo thứ tự cần ghép" };
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
-        foreach (var mp3 in dlg.FileNames)
+        foreach (var mp3 in dlg.FileNames.OrderBy(Path.GetFileNameWithoutExtension, NaturalNameComparer.Instance))
         {
             var srt = Path.ChangeExtension(mp3, ".srt");
             _tracks.Add(new MergeTrack(mp3, srt, 1));
         }
         RefreshGrid();
+    }
+
+    private sealed class NaturalNameComparer : IComparer<string?>
+    {
+        public static readonly NaturalNameComparer Instance = new();
+        public int Compare(string? x, string? y)
+        {
+            if (ReferenceEquals(x, y)) return 0;
+            if (x is null) return -1;
+            if (y is null) return 1;
+            int ix = 0, iy = 0;
+            while (ix < x.Length && iy < y.Length)
+            {
+                if (char.IsDigit(x[ix]) && char.IsDigit(y[iy]))
+                {
+                    int sx = ix, sy = iy;
+                    while (ix < x.Length && char.IsDigit(x[ix])) ix++;
+                    while (iy < y.Length && char.IsDigit(y[iy])) iy++;
+                    var nx = x.AsSpan(sx, ix - sx).TrimStart('0');
+                    var ny = y.AsSpan(sy, iy - sy).TrimStart('0');
+                    if (nx.Length != ny.Length) return nx.Length.CompareTo(ny.Length);
+                    int cmpNum = nx.CompareTo(ny, StringComparison.Ordinal);
+                    if (cmpNum != 0) return cmpNum;
+                }
+                else
+                {
+                    int cmpCh = char.ToUpperInvariant(x[ix]).CompareTo(char.ToUpperInvariant(y[iy]));
+                    if (cmpCh != 0) return cmpCh;
+                    ix++;
+                    iy++;
+                }
+            }
+            return (x.Length - ix).CompareTo(y.Length - iy);
+        }
     }
 
     private void SetSrt()
